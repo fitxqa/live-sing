@@ -2,7 +2,20 @@ package qa.fitx.livesing
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ContentUris
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.view.Gravity
+import android.widget.LinearLayout
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioDeviceCallback
@@ -72,6 +85,21 @@ class MainActivity : AppCompatActivity() {
     private var embedVideoId: String? = null
     private var forcePage = false
 
+    private lateinit var prefs: android.content.SharedPreferences
+    private lateinit var tvMicState: TextView
+    private lateinit var tvRecTime: TextView
+    private lateinit var btnRecord: Button
+    private lateinit var swAutoRec: MaterialSwitch
+    private lateinit var recList: LinearLayout
+    private val presetButtons = LinkedHashMap<String, MaterialButton>()
+    private val sliders = HashMap<String, SeekBar>()
+    private val switches = HashMap<String, MaterialSwitch>()
+    private var applyingPreset = false
+    private var previewPlayer: MediaPlayer? = null
+    private var previewUri: Uri? = null
+    private var wasRecording = false
+    private var tickCount = 0
+
     // ---------- file pickers / permission ----------
 
     private val pickSong = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -106,10 +134,16 @@ class MainActivity : AppCompatActivity() {
         tvTimeDur = findViewById(R.id.tvTimeDur)
         tvKey = findViewById(R.id.tvKey)
         seek = findViewById(R.id.seek)
-        musicBar = findViewById(R.id.musicBar)
         micLevel = findViewById(R.id.micLevel)
         btnPlay = findViewById(R.id.btnPlay)
         btnMic = findViewById(R.id.btnMic)
+        tvMicState = findViewById(R.id.tvMicState)
+        tvRecTime = findViewById(R.id.tvRecTime)
+        btnRecord = findViewById(R.id.btnRecord)
+        swAutoRec = findViewById(R.id.swAutoRec)
+        recList = findViewById(R.id.recList)
+        prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        engine.s = VoiceSettings.load(prefs)
 
         setupWebView()
 
@@ -135,11 +169,12 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        bindSlider(musicBar, R.id.tvMusicVal) { applyMusicVolume() }
-        bindSlider(findViewById(R.id.voiceBar), R.id.tvVoiceVal) { engine.gain = it / 100f }
-        bindSlider(findViewById(R.id.echoBar), R.id.tvEchoVal) { engine.echo = it / 100f }
-        engine.gain = findViewById<SeekBar>(R.id.voiceBar).progress / 100f
-        engine.echo = findViewById<SeekBar>(R.id.echoBar).progress / 100f
+        val musicBox = findViewById<LinearLayout>(R.id.musicBox)
+        musicBar = addSlider(musicBox, "🎵 Music", prefs.getInt("music", 60), { it.toString() }) {
+            applyMusicVolume(); prefs.edit().putInt("music", it).apply()
+        }
+        setupVoiceUi()
+        setupRecordingUi()
 
         findViewById<Button>(R.id.btnKeyDown).setOnClickListener { changeKey(-1) }
         findViewById<Button>(R.id.btnKeyUp).setOnClickListener { changeKey(1) }
@@ -158,6 +193,7 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         engine.stop()
+        previewPlayer?.release()
         player?.release()
         player = null
         web.destroy()
@@ -382,7 +418,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 Mode.NONE -> {}
             }
-            micLevel.progress = (engine.level * 300).toInt().coerceIn(0, 100)
+            updateMicMeter()
+            updateRecording()
+            if (++tickCount % 5 == 0) engine.tune()
             handler.postDelayed(this, 200)
         }
     }
@@ -421,6 +459,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startMic() {
+        engine.s.save(prefs)
         if (engine.start()) {
             btnMic.text = "Mic ON – tap to stop"
             btnMic.setTextColor(ContextCompat.getColor(this, R.color.orange))
@@ -430,6 +469,346 @@ class MainActivity : AppCompatActivity() {
     private fun stopMic() {
         engine.stop()
         btnMic.text = "Mic OFF – tap to start"
+        btnMic.setTextColor(ContextCompat.getColor(this, R.color.orange))
+    }
+
+    private fun updateMicMeter() {
+        if (!engine.isRunning) {
+            micLevel.progress = 0
+            tvMicState.text = "Mic off"
+            tvMicState.setTextColor(Color.parseColor("#777777"))
+            return
+        }
+        val lv = engine.level
+        micLevel.progress = (lv * 400).toInt().coerceIn(0, 100)
+        when {
+            lv < 0.004f -> { tvMicState.text = "Listening…"; tvMicState.setTextColor(Color.parseColor("#777777")) }
+            lv < 0.015f -> { tvMicState.text = "Too soft"; tvMicState.setTextColor(Color.parseColor("#E65100")) }
+            lv > 0.30f -> { tvMicState.text = "Too loud"; tvMicState.setTextColor(Color.parseColor("#C62828")) }
+            else -> { tvMicState.text = "Good level"; tvMicState.setTextColor(Color.parseColor("#2E7D32")) }
+        }
+    }
+
+    // ---------- voice effects ----------
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun addSlider(
+        parent: LinearLayout, label: String, value: Int,
+        show: (Int) -> String, onChange: (Int) -> Unit
+    ): SeekBar {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        val tv = TextView(this).apply { text = label; textSize = 13f }
+        row.addView(tv, LinearLayout.LayoutParams(dp(78), LinearLayout.LayoutParams.WRAP_CONTENT))
+        val bar = SeekBar(this).apply { max = 100; progress = value }
+        row.addView(bar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val v = TextView(this).apply { text = show(value); textSize = 13f; gravity = Gravity.END }
+        row.addView(v, LinearLayout.LayoutParams(dp(34), LinearLayout.LayoutParams.WRAP_CONTENT))
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
+                v.text = show(p); onChange(p)
+            }
+            override fun onStartTrackingTouch(s: SeekBar) {}
+            override fun onStopTrackingTouch(s: SeekBar) {}
+        })
+        parent.addView(row)
+        return bar
+    }
+
+    private fun dbLabel(v: Int): String {
+        val db = Math.round((v - 50) / 50f * 9f)
+        return if (db > 0) "+$db" else "$db"
+    }
+
+    private fun setupVoiceUi() {
+        val s = engine.s
+        // Preset buttons, 2 per row
+        val presetBox = findViewById<LinearLayout>(R.id.presetBox)
+        val names = VoiceSettings.PRESETS.keys.toList() + "Custom"
+        var row: LinearLayout? = null
+        names.forEachIndexed { i, name ->
+            if (i % 2 == 0) {
+                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                presetBox.addView(row)
+            }
+            val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = name
+                textSize = 13f
+                setOnClickListener { selectPreset(name) }
+            }
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            if (i % 2 == 1) lp.marginStart = dp(6)
+            row!!.addView(b, lp)
+            presetButtons[name] = b
+        }
+
+        val box = findViewById<LinearLayout>(R.id.sliderBox)
+        val pct: (Int) -> String = { it.toString() }
+        sliders["voice"] = addSlider(box, "🎤 Voice", s.voice, pct) { s.voice = it; voiceChanged() }
+        sliders["reverb"] = addSlider(box, "✨ Reverb", s.reverb, pct) { s.reverb = it; voiceChanged() }
+        sliders["room"] = addSlider(box, "🏛 Room size", s.room, pct) { s.room = it; voiceChanged() }
+        sliders["echo"] = addSlider(box, "〰 Echo", s.echo, pct) { s.echo = it; voiceChanged() }
+        sliders["bass"] = addSlider(box, "🔈 Bass", s.bass, ::dbLabel) { s.bass = it; voiceChanged() }
+        sliders["treble"] = addSlider(box, "🔔 Treble", s.treble, ::dbLabel) { s.treble = it; voiceChanged() }
+
+        val tb = findViewById<LinearLayout>(R.id.toggleBox)
+        switches["auto"] = addToggle(tb, "Auto level", "Keeps soft and loud notes even", s.autoLevel) { s.autoLevel = it; voiceChanged() }
+        switches["noise"] = addToggle(tb, "Noise cut", "Silences room noise between lines", s.noiseCut) { s.noiseCut = it; voiceChanged() }
+        switches["clarity"] = addToggle(tb, "Clarity", "Brighter, clearer words", s.clarity) { s.clarity = it; voiceChanged() }
+        switches["low"] = addToggle(tb, "Low delay mode", "Fastest monitoring in headphones", s.lowDelay) {
+            s.lowDelay = it; s.save(prefs); engine.restart()
+        }
+        highlightPreset(s.preset)
+        engine.apply()
+    }
+
+    private fun addToggle(parent: LinearLayout, title: String, sub: String, on: Boolean, onChange: (Boolean) -> Unit): MaterialSwitch {
+        val sw = MaterialSwitch(this).apply {
+            text = "$title\n$sub"
+            textSize = 13f
+            isChecked = on
+            setOnCheckedChangeListener { _, c -> onChange(c) }
+        }
+        parent.addView(sw, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        return sw
+    }
+
+    private fun voiceChanged() {
+        if (!applyingPreset && engine.s.preset != "Custom") {
+            engine.s.preset = "Custom"
+            highlightPreset("Custom")
+        }
+        engine.apply()
+        engine.s.save(prefs)
+    }
+
+    private fun selectPreset(name: String) {
+        val p = VoiceSettings.PRESETS[name]
+        if (p == null) { highlightPreset("Custom"); engine.s.preset = "Custom"; engine.s.save(prefs); return }
+        applyingPreset = true
+        val s = engine.s
+        s.voice = p.voice; s.reverb = p.reverb; s.room = p.room; s.echo = p.echo
+        s.bass = p.bass; s.treble = p.treble
+        s.autoLevel = p.autoLevel; s.noiseCut = p.noiseCut; s.clarity = p.clarity
+        s.preset = name
+        sliders["voice"]?.progress = s.voice
+        sliders["reverb"]?.progress = s.reverb
+        sliders["room"]?.progress = s.room
+        sliders["echo"]?.progress = s.echo
+        sliders["bass"]?.progress = s.bass
+        sliders["treble"]?.progress = s.treble
+        switches["auto"]?.isChecked = s.autoLevel
+        switches["noise"]?.isChecked = s.noiseCut
+        switches["clarity"]?.isChecked = s.clarity
+        applyingPreset = false
+        highlightPreset(name)
+        engine.apply()
+        s.save(prefs)
+    }
+
+    private fun highlightPreset(name: String) {
+        val orange = ContextCompat.getColor(this, R.color.orange)
+        for ((n, b) in presetButtons) {
+            if (n == name) {
+                b.strokeWidth = dp(2)
+                b.strokeColor = ColorStateList.valueOf(orange)
+                b.setTextColor(orange)
+            } else {
+                b.strokeWidth = dp(1)
+                b.strokeColor = ColorStateList.valueOf(Color.parseColor("#DDDDDD"))
+                b.setTextColor(Color.parseColor("#444444"))
+            }
+        }
+    }
+
+    // ---------- recording ----------
+
+    private val askProjection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val data = r.data
+        if (r.resultCode == RESULT_OK && data != null) startRecorder(r.resultCode, data)
+        else toast("Recording needs the \"Start now\" permission")
+    }
+
+    private val askNotif = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private fun setupRecordingUi() {
+        swAutoRec.isChecked = prefs.getBoolean("autoRec", true)
+        swAutoRec.setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("autoRec", c).apply() }
+        btnRecord.setOnClickListener { onRecordClick() }
+        loadRecordings()
+    }
+
+    private fun onRecordClick() {
+        if (RecState.recording) {
+            RecorderService.stop(this)
+            btnRecord.text = "Saving…"
+            return
+        }
+        if (Build.VERSION.SDK_INT < 29) { toast("Recording needs Android 10 or newer"); return }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        askProjection.launch(mpm.createScreenCaptureIntent())
+    }
+
+    private fun startRecorder(code: Int, data: Intent) {
+        val title = tvSong.text?.toString()?.takeIf { it.isNotBlank() && !it.startsWith("Pick") && !it.startsWith("Tap") } ?: "Live Sing"
+        val i = Intent(this, RecorderService::class.java)
+            .putExtra(RecorderService.EXTRA_CODE, code)
+            .putExtra(RecorderService.EXTRA_DATA, data)
+            .putExtra(RecorderService.EXTRA_TITLE, title.substringBeforeLast('.'))
+        ContextCompat.startForegroundService(this, i)
+        // Use the capture-safe audio path while recording.
+        engine.capturable = true
+        engine.restart()
+        if (swAutoRec.isChecked && mode != Mode.NONE) {
+            handler.postDelayed({
+                seekToMs(0)
+                if (!isPlaying) togglePlay()
+            }, 700)
+        }
+    }
+
+    private fun updateRecording() {
+        val rec = RecState.recording
+        if (rec) {
+            val sec = (SystemClock.elapsedRealtime() - RecState.startMs) / 1000
+            tvRecTime.text = "%02d:%02d".format(sec / 60, sec % 60)
+            if (btnRecord.text.toString() != "Saving…") btnRecord.text = "⏹ Stop"
+        }
+        if (wasRecording && !rec) {
+            btnRecord.text = "⏺ Record"
+            tvRecTime.text = "00:00"
+            engine.capturable = false
+            engine.restart()
+            RecState.error?.let { toast(it); RecState.error = null }
+            if (RecState.lastSaved != null) { toast("Saved to Music/LiveSing"); RecState.lastSaved = null }
+            loadRecordings()
+        } else if (!rec && btnRecord.text.toString() == "Saving…") {
+            btnRecord.text = "⏺ Record"
+            RecState.error?.let { toast(it); RecState.error = null }
+        }
+        wasRecording = rec
+    }
+
+    private data class RecItem(val uri: Uri, val name: String, val date: Long, val durMs: Long)
+
+    private fun loadRecordings() {
+        recList.removeAllViews()
+        val items = mutableListOf<RecItem>()
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                val col = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val proj = arrayOf(
+                    MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME,
+                    MediaStore.Audio.Media.DATE_ADDED, MediaStore.Audio.Media.DURATION
+                )
+                contentResolver.query(
+                    col, proj, "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?",
+                    arrayOf("Music/LiveSing%"), "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0)
+                        items.add(RecItem(ContentUris.withAppendedId(col, id), c.getString(1) ?: "Recording",
+                            c.getLong(2) * 1000, c.getLong(3)))
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        if (items.isEmpty()) {
+            recList.addView(TextView(this).apply {
+                text = "No recordings yet"
+                textSize = 13f
+                setTextColor(Color.parseColor("#777777"))
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+            })
+            return
+        }
+        val df = SimpleDateFormat("d MMM, h:mm a", Locale.getDefault())
+        items.forEachIndexed { idx, item -> recList.addView(recRow(item, df, idx < items.size - 1)) }
+    }
+
+    private fun recRow(item: RecItem, df: SimpleDateFormat, divider: Boolean): View {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(4), dp(4), dp(4))
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this).apply {
+            text = item.name.removeSuffix(".m4a"); textSize = 13f; maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor("#222222"))
+        })
+        texts.addView(TextView(this).apply {
+            text = "${df.format(Date(item.date))} · ${fmt(item.durMs)}"; textSize = 11f
+            setTextColor(Color.parseColor("#777777"))
+        })
+        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        fun small(label: String, onClick: (MaterialButton) -> Unit): MaterialButton =
+            MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+                text = label; textSize = 12f; minWidth = 0; minimumWidth = 0
+                setPadding(dp(8), 0, dp(8), 0)
+                setOnClickListener { onClick(this) }
+            }
+        row.addView(small(if (previewUri == item.uri) "Stop" else "Play") { b -> togglePreview(item.uri, b) })
+        row.addView(small("Share") { shareRecording(item.uri) })
+        row.addView(small("Delete") { deleteRecording(item) })
+        wrap.addView(row)
+        if (divider) wrap.addView(View(this).apply { setBackgroundColor(Color.parseColor("#EEEEEE")) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
+        return wrap
+    }
+
+    private fun stopPreview() {
+        previewPlayer?.release()
+        previewPlayer = null
+        previewUri = null
+    }
+
+    private fun togglePreview(uri: Uri, b: MaterialButton) {
+        if (previewUri == uri) { stopPreview(); b.text = "Play"; return }
+        stopPreview()
+        try {
+            val mp = MediaPlayer()
+            mp.setDataSource(this, uri)
+            mp.setOnCompletionListener { stopPreview(); loadRecordings() }
+            mp.prepare()
+            mp.start()
+            previewPlayer = mp
+            previewUri = uri
+            loadRecordings()
+        } catch (e: Exception) {
+            toast("Can't play this recording")
+        }
+    }
+
+    private fun shareRecording(uri: Uri) {
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("audio/mp4")
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(send, "Share recording"))
+    }
+
+    private fun deleteRecording(item: RecItem) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete recording?")
+            .setMessage(item.name.removeSuffix(".m4a"))
+            .setPositiveButton("Delete") { _, _ ->
+                if (previewUri == item.uri) stopPreview()
+                try { contentResolver.delete(item.uri, null, null) } catch (_: Exception) { toast("Couldn't delete") }
+                loadRecordings()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ---------- headset ----------
