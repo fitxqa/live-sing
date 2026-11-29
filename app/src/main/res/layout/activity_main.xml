@@ -254,13 +254,13 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:max="100"
-                android:progress="85" />
+                android:progress="60" />
 
             <TextView
                 android:id="@+id/tvVoiceVal"
                 android:layout_width="32dp"
                 android:layout_height="wrap_content"
-                android:text="85"
+                android:text="60"
                 android:textSize="13sp" />
         </LinearLayout>
 
@@ -283,13 +283,13 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:max="100"
-                android:progress="30" />
+                android:progress="15" />
 
             <TextView
                 android:id="@+id/tvEchoVal"
                 android:layout_width="32dp"
                 android:layout_height="wrap_content"
-                android:text="30"
+                android:text="15"
                 android:textSize="13sp" />
         </LinearLayout>
 
