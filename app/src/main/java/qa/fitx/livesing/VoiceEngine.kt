@@ -19,11 +19,11 @@ object NativeEngine {
 
 data class VoiceSettings(
     var voice: Int = 60,
-    var reverb: Int = 30,
-    var room: Int = 45,
-    var echo: Int = 5,
+    var reverb: Int = 25,
+    var room: Int = 40,
+    var echo: Int = 4,
     var bass: Int = 50,
-    var treble: Int = 60,
+    var treble: Int = 58,
     var autoLevel: Boolean = true,
     var noiseCut: Boolean = true,
     var clarity: Boolean = true,
@@ -54,11 +54,11 @@ data class VoiceSettings(
 
         /** name -> voice, reverb, room, echo, bass, treble, autoLevel, noiseCut, clarity */
         val PRESETS: Map<String, VoiceSettings> = linkedMapOf(
-            "Natural" to VoiceSettings(60, 10, 30, 0, 50, 50, true, true, false),
-            "Studio" to VoiceSettings(60, 30, 45, 5, 50, 60, true, true, true),
-            "Concert hall" to VoiceSettings(60, 55, 85, 0, 50, 55, true, true, true),
-            "Stage" to VoiceSettings(65, 25, 40, 20, 55, 60, true, true, true),
-            "Warm" to VoiceSettings(60, 30, 50, 5, 65, 40, true, true, false)
+            "Natural" to VoiceSettings(60, 8, 30, 0, 50, 50, true, true, false),
+            "Studio" to VoiceSettings(60, 25, 40, 4, 50, 58, true, true, true),
+            "Concert hall" to VoiceSettings(60, 40, 85, 0, 50, 55, true, true, true),
+            "Stage" to VoiceSettings(62, 22, 45, 18, 52, 58, true, true, true),
+            "Warm" to VoiceSettings(60, 25, 50, 4, 62, 45, true, true, false)
         )
     }
 }

@@ -1,6 +1,7 @@
-// Live Sing voice engine (Oboe).
-// Chain: high-pass -> noise cut -> bass/treble -> clarity -> auto level
-//        -> voice volume -> echo + studio reverb -> soft limiter.
+// Live Sing studio vocal engine (Oboe), stereo output.
+// Chain: high-pass -> soft noise expander -> EQ (bass, mud cut, presence, air, treble)
+//        -> de-esser -> RMS soft-knee compressor -> voice volume
+//        -> stereo ping-pong echo + pre-delayed stereo hall reverb -> peak limiter.
 // Output is Shared mode so TikTok screen share and recording can capture it.
 #include <jni.h>
 #include <oboe/Oboe.h>
@@ -25,36 +26,35 @@ struct Biquad {
         z2 = b2 * x - a2 * y;
         return y;
     }
+    void set(float nb0, float nb1, float nb2, float a0, float na1, float na2) {
+        b0 = nb0 / a0; b1 = nb1 / a0; b2 = nb2 / a0; a1 = na1 / a0; a2 = na2 / a0;
+    }
+    void highPass(float sr, float f, float q) {
+        float w = 2 * kPi * f / sr, c = cosf(w), alpha = sinf(w) / (2 * q);
+        set((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + alpha, -2 * c, 1 - alpha);
+    }
     void lowShelf(float sr, float f, float db) {
         float A = powf(10.f, db / 40.f), w = 2 * kPi * f / sr, c = cosf(w), s = sinf(w);
-        float alpha = s / 2 * sqrtf(2.f), sq = 2 * sqrtf(A) * alpha;
-        float a0 = (A + 1) + (A - 1) * c + sq;
-        b0 = A * ((A + 1) - (A - 1) * c + sq) / a0;
-        b1 = 2 * A * ((A - 1) - (A + 1) * c) / a0;
-        b2 = A * ((A + 1) - (A - 1) * c - sq) / a0;
-        a1 = -2 * ((A - 1) + (A + 1) * c) / a0;
-        a2 = ((A + 1) + (A - 1) * c - sq) / a0;
+        float sq = 2 * sqrtf(A) * (s / 2 * sqrtf(2.f));
+        set(A * ((A + 1) - (A - 1) * c + sq), 2 * A * ((A - 1) - (A + 1) * c), A * ((A + 1) - (A - 1) * c - sq),
+            (A + 1) + (A - 1) * c + sq, -2 * ((A - 1) + (A + 1) * c), (A + 1) + (A - 1) * c - sq);
     }
     void highShelf(float sr, float f, float db) {
         float A = powf(10.f, db / 40.f), w = 2 * kPi * f / sr, c = cosf(w), s = sinf(w);
-        float alpha = s / 2 * sqrtf(2.f), sq = 2 * sqrtf(A) * alpha;
-        float a0 = (A + 1) - (A - 1) * c + sq;
-        b0 = A * ((A + 1) + (A - 1) * c + sq) / a0;
-        b1 = -2 * A * ((A - 1) + (A + 1) * c) / a0;
-        b2 = A * ((A + 1) + (A - 1) * c - sq) / a0;
-        a1 = 2 * ((A - 1) - (A + 1) * c) / a0;
-        a2 = ((A + 1) - (A - 1) * c - sq) / a0;
+        float sq = 2 * sqrtf(A) * (s / 2 * sqrtf(2.f));
+        set(A * ((A + 1) + (A - 1) * c + sq), -2 * A * ((A - 1) + (A + 1) * c), A * ((A + 1) + (A - 1) * c - sq),
+            (A + 1) - (A - 1) * c + sq, 2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - sq);
     }
     void peak(float sr, float f, float q, float db) {
-        float A = powf(10.f, db / 40.f), w = 2 * kPi * f / sr, c = cosf(w), s = sinf(w);
-        float alpha = s / (2 * q);
-        float a0 = 1 + alpha / A;
-        b0 = (1 + alpha * A) / a0;
-        b1 = -2 * c / a0;
-        b2 = (1 - alpha * A) / a0;
-        a1 = -2 * c / a0;
-        a2 = (1 - alpha / A) / a0;
+        float A = powf(10.f, db / 40.f), w = 2 * kPi * f / sr, c = cosf(w), alpha = sinf(w) / (2 * q);
+        set(1 + alpha * A, -2 * c, 1 - alpha * A, 1 + alpha / A, -2 * c, 1 - alpha / A);
     }
+};
+
+struct OnePole {  // simple low-pass
+    float a = 0.5f, z = 0;
+    void setLow(float sr, float f) { a = 1.0f - expf(-2 * kPi * f / sr); }
+    inline float process(float x) { z += a * (x - z); return z; }
 };
 
 struct Comb {
@@ -79,8 +79,14 @@ struct Allpass {
     }
 };
 
+struct DelayLine {
+    std::vector<float> buf; size_t i = 0;
+    inline float read() const { return buf[i]; }
+    inline void write(float v) { buf[i] = v; if (++i >= buf.size()) i = 0; }
+};
+
 struct Params {
-    float gain = 1.0f, reverb = 0.3f, room = 0.45f, echo = 0.05f, bassDb = 0, trebleDb = 1.8f;
+    float gain = 1.0f, reverb = 0.25f, room = 0.45f, echo = 0.05f, bassDb = 0, trebleDb = 1.8f;
     bool autoLevel = true, gate = true, clarity = true;
 };
 
@@ -111,7 +117,6 @@ public:
         level = 0.0f;
     }
 
-    // Called about once a second: if the sound crackles (underruns), add a little buffer.
     void tune() {
         std::unique_lock<std::mutex> l(mMutex, std::try_to_lock);
         if (!l.owns_lock() || !mOut) return;
@@ -128,7 +133,7 @@ public:
         float *out = static_cast<float *>(audioData);
         auto input = mIn;
         if (!input || numFrames > (int32_t) mInBuf.size()) {
-            for (int i = 0; i < numFrames; i++) out[i] = 0.0f;
+            for (int i = 0; i < numFrames * 2; i++) out[i] = 0.0f;
             return oboe::DataCallbackResult::Continue;
         }
         if (mDirty && mParamMutex.try_lock()) {
@@ -155,67 +160,100 @@ public:
         if (r) got = r.value();
 
         const Params &p = mP;
-        const float fbEcho = 0.25f;
-        const float revFb = 0.70f + p.room * 0.27f;
-        const float revDamp = 0.25f;
-        const size_t dlen = mDelay.size();
+        const float revFb = 0.74f + p.room * 0.24f;    // decay
+        const float revDamp = 0.35f - p.room * 0.15f;  // bigger room = brighter tail
+        const float revWet = p.reverb * 3.0f;
+        const float echoFb = 0.35f;
         double sum = 0.0;
 
         for (int i = 0; i < numFrames; i++) {
             float x = i < got ? mInBuf[i] : 0.0f;
             sum += (double) x * x;
 
-            // High-pass ~90 Hz
-            float y = mHpA * (mHpY + x - mHpX);
-            mHpX = x;
-            mHpY = y;
+            // 1. High-pass 100 Hz (rumble, pops)
+            float y = mHp.process(x);
 
-            // Noise cut (gate)
-            float ax = fabsf(y);
-            mGateEnv = ax > mGateEnv ? ax : mGateEnv * mGateRel;
-            float target = (!p.gate || mGateEnv > 0.006f) ? 1.0f : 0.0f;
-            mGateGain += (target - mGateGain) * (target > mGateGain ? 0.02f : mGateFall);
-            y *= mGateGain;
+            // 2. Soft noise expander (gentle, never chops word endings)
+            if (p.gate) {
+                float a = y * y;
+                mExpEnv += (a > mExpEnv ? mExpAtk : mExpRel) * (a - mExpEnv);
+                float rms = sqrtf(mExpEnv);
+                float target = 1.0f;
+                if (rms < 0.004f) {
+                    float ratio = rms / 0.004f;
+                    target = ratio * ratio;          // 3:1 downward expansion
+                    if (target < 0.03f) target = 0.03f;
+                }
+                mExpGain += (target > mExpGain ? 0.01f : mExpFall) * (target - mExpGain);
+                y *= mExpGain;
+            }
 
-            // Tone
+            // 3. Studio EQ
             y = mBass.process(y);
+            if (p.clarity) {
+                y = mMud.process(y);
+                y = mPresence.process(y);
+                y = mAir.process(y);
+            }
             y = mTreble.process(y);
-            if (p.clarity) y = mPresence.process(y);
 
-            // Auto level (compressor)
+            // 4. De-esser: tame harsh "s" sounds
+            if (p.clarity) {
+                float s = mSib.process(y);
+                float sa = s * s;
+                mSibEnv += (sa > mSibEnv ? mCompAtk : mSibRel) * (sa - mSibEnv);
+                float se = sqrtf(mSibEnv);
+                if (se > 0.025f) {
+                    float g = sqrtf(0.025f / se);
+                    y -= s * (1.0f - g);
+                }
+            }
+
+            // 5. RMS soft-knee compressor (-20 dB, 3:1, 6 dB knee, +5 dB makeup)
             if (p.autoLevel) {
-                float a = fabsf(y);
-                mCompEnv += (a > mCompEnv ? mCompAtk : mCompRel) * (a - mCompEnv);
-                float g = 1.0f;
-                if (mCompEnv > 0.08f) g = powf(mCompEnv / 0.08f, -0.6667f); // 3:1
-                y *= g * 1.8f;
+                float a = y * y;
+                mRms += mRmsCoef * (a - mRms);
+                float lvl = 10.0f * log10f(mRms + 1e-10f);
+                float over = lvl + 20.0f;
+                float gr;
+                if (over <= -3.0f) gr = 0.0f;
+                else if (over < 3.0f) gr = -0.6667f * (over + 3.0f) * (over + 3.0f) / 12.0f;
+                else gr = -0.6667f * over;
+                mGrDb += (gr < mGrDb ? mCompAtk : mCompRel) * (gr - mGrDb);
+                y *= powf(10.0f, (mGrDb + 5.0f) / 20.0f);
             }
 
             float dry = y * p.gain;
 
-            // Echo
-            float wetEcho = 0.0f;
-            if (dlen > 0) {
-                wetEcho = mDelay[mDpos];
-                mLp += 0.35f * ((dry + wetEcho * fbEcho) - mLp);
-                mDelay[mDpos] = mLp;
-                if (++mDpos >= dlen) mDpos = 0;
-            }
+            // 6. Stereo ping-pong echo
+            float eL = mEchoL.read(), eR = mEchoR.read();
+            mEchoL.write(mEchoLp.process(dry + eR * echoFb));
+            mEchoR.write(mEchoLp2.process(eL * echoFb));
 
-            // Studio reverb
-            float rev = 0.0f;
+            // 7. Stereo hall reverb with 25 ms pre-delay and filtered input
+            float rL = 0.0f, rR = 0.0f;
+            float pre = mPre.read();
+            mPre.write(dry);
             if (p.reverb > 0.001f) {
-                float rin = dry * 0.015f;
-                for (auto &c : mCombs) rev += c.process(rin, revFb, revDamp);
-                for (auto &a : mAllpass) rev = a.process(rev);
+                float rin = mRevLp.process(pre - mRevHpLp.process(pre)) * 0.015f;
+                for (auto &c : mCombL) rL += c.process(rin, revFb, revDamp);
+                for (auto &c : mCombR) rR += c.process(rin, revFb, revDamp);
+                for (auto &a : mApL) rL = a.process(rL);
+                for (auto &a : mApR) rR = a.process(rR);
             }
 
-            float v = dry + wetEcho * p.echo * 0.8f + rev * p.reverb * 2.5f;
+            float L = dry + eL * p.echo + rL * revWet;
+            float R = dry + eR * p.echo + rR * revWet;
 
-            // Soft limiter (only touches loud peaks)
-            float av = fabsf(v);
-            if (av > 0.8f) v = (v > 0 ? 1.f : -1.f) * (0.8f + 0.2f * tanhf((av - 0.8f) / 0.2f));
-            out[i] = v;
+            // 8. Peak limiter at -1 dBFS, then safety clip
+            float pk = fabsf(L) > fabsf(R) ? fabsf(L) : fabsf(R);
+            if (pk > mLimEnv) mLimEnv = pk; else mLimEnv += mLimRel * (pk - mLimEnv);
+            float lg = mLimEnv > 0.89f ? 0.89f / mLimEnv : 1.0f;
+            L *= lg; R *= lg;
+            if (L > 1.f) L = 1.f; else if (L < -1.f) L = -1.f;
+            if (R > 1.f) R = 1.f; else if (R < -1.f) R = -1.f;
+            out[2 * i] = L;
+            out[2 * i + 1] = R;
         }
         level = numFrames > 0 ? (float) std::sqrt(sum / numFrames) : 0.0f;
         return oboe::DataCallbackResult::Continue;
@@ -242,43 +280,62 @@ private:
     int32_t mLastXrun = 0;
     float mSr = 48000;
 
-    std::vector<float> mInBuf, mDelay;
-    size_t mDpos = 0;
-    float mHpA = 0.99f, mHpX = 0, mHpY = 0, mLp = 0;
-    float mGateEnv = 0, mGateGain = 1, mGateRel = 0.999f, mGateFall = 0.0002f;
-    float mCompEnv = 0, mCompAtk = 0.004f, mCompRel = 0.0002f;
-    Biquad mBass, mTreble, mPresence;
-    std::vector<Comb> mCombs;
-    std::vector<Allpass> mAllpass;
+    std::vector<float> mInBuf;
+    Biquad mHp, mBass, mMud, mPresence, mAir, mTreble, mSib;
+    OnePole mEchoLp, mEchoLp2, mRevLp, mRevHpLp;
+    DelayLine mEchoL, mEchoR, mPre;
+    std::vector<Comb> mCombL, mCombR;
+    std::vector<Allpass> mApL, mApR;
+    float mExpEnv = 0, mExpGain = 1, mExpAtk = 0.01f, mExpRel = 0.001f, mExpFall = 0.0002f;
+    float mSibEnv = 0, mSibRel = 0.001f;
+    float mRms = 0, mRmsCoef = 0.002f, mGrDb = 0, mCompAtk = 0.004f, mCompRel = 0.0002f;
+    float mLimEnv = 0, mLimRel = 0.0002f;
 
     void updateFilters() {
-        mBass.lowShelf(mSr, 200.f, mP.bassDb);
-        mTreble.highShelf(mSr, 4500.f, mP.trebleDb);
-        mPresence.peak(mSr, 3000.f, 0.9f, 4.0f);
+        mBass.lowShelf(mSr, 180.f, mP.bassDb);
+        mMud.peak(mSr, 350.f, 1.0f, -2.5f);
+        mPresence.peak(mSr, 3500.f, 0.8f, 2.5f);
+        mAir.highShelf(mSr, 10000.f, 2.0f);
+        mTreble.highShelf(mSr, 5000.f, mP.trebleDb);
     }
+
+    static float coef(float sr, float sec) { return 1.0f - expf(-1.0f / (sec * sr)); }
 
     void setupDsp() {
         mSr = (float) mOut->getSampleRate();
         float scale = mSr / 44100.f;
         static const int combLen[8] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
         static const int apLen[4] = {556, 441, 341, 225};
-        mCombs.assign(8, Comb());
-        for (int i = 0; i < 8; i++) mCombs[i].buf.assign((size_t) (combLen[i] * scale), 0.0f);
-        mAllpass.assign(4, Allpass());
-        for (int i = 0; i < 4; i++) mAllpass[i].buf.assign((size_t) (apLen[i] * scale), 0.0f);
-
+        const int spread = 23;
+        mCombL.assign(8, Comb()); mCombR.assign(8, Comb());
+        for (int i = 0; i < 8; i++) {
+            mCombL[i].buf.assign((size_t) (combLen[i] * scale), 0.0f);
+            mCombR[i].buf.assign((size_t) ((combLen[i] + spread) * scale), 0.0f);
+        }
+        mApL.assign(4, Allpass()); mApR.assign(4, Allpass());
+        for (int i = 0; i < 4; i++) {
+            mApL[i].buf.assign((size_t) (apLen[i] * scale), 0.0f);
+            mApR[i].buf.assign((size_t) ((apLen[i] + spread) * scale), 0.0f);
+        }
+        mEchoL.buf.assign((size_t) (mSr * 0.18f), 0.0f); mEchoL.i = 0;
+        mEchoR.buf.assign((size_t) (mSr * 0.18f), 0.0f); mEchoR.i = 0;
+        mPre.buf.assign((size_t) (mSr * 0.025f), 0.0f); mPre.i = 0;
         mInBuf.assign(8192, 0.0f);
-        mDelay.assign((size_t) (mSr * 0.16f), 0.0f);
-        mDpos = 0;
-        float rc = 1.0f / (2.0f * kPi * 90.0f), dt = 1.0f / mSr;
-        mHpA = rc / (rc + dt);
-        mHpX = mHpY = mLp = 0;
-        mGateRel = expf(-1.0f / (0.10f * mSr));
-        mGateFall = 1.0f - expf(-1.0f / (0.15f * mSr));
-        mCompAtk = 1.0f - expf(-1.0f / (0.005f * mSr));
-        mCompRel = 1.0f - expf(-1.0f / (0.12f * mSr));
-        mGateEnv = mCompEnv = 0;
-        mGateGain = 1;
+
+        mHp = Biquad(); mHp.highPass(mSr, 100.f, 0.707f);
+        mSib = Biquad(); mSib.highPass(mSr, 5500.f, 0.707f);
+        mBass = Biquad(); mMud = Biquad(); mPresence = Biquad(); mAir = Biquad(); mTreble = Biquad();
+        mEchoLp = OnePole(); mEchoLp.setLow(mSr, 4500.f);
+        mEchoLp2 = OnePole(); mEchoLp2.setLow(mSr, 4500.f);
+        mRevLp = OnePole(); mRevLp.setLow(mSr, 7000.f);
+        mRevHpLp = OnePole(); mRevHpLp.setLow(mSr, 250.f);
+
+        mExpAtk = coef(mSr, 0.002f); mExpRel = coef(mSr, 0.05f); mExpFall = coef(mSr, 0.2f);
+        mSibRel = coef(mSr, 0.03f);
+        mRmsCoef = coef(mSr, 0.01f); mCompAtk = coef(mSr, 0.008f); mCompRel = coef(mSr, 0.15f);
+        mLimRel = coef(mSr, 0.1f);
+        mExpEnv = mSibEnv = mRms = mGrDb = mLimEnv = 0;
+        mExpGain = 1;
         {
             std::lock_guard<std::mutex> l(mParamMutex);
             mP = mPending;
@@ -293,7 +350,7 @@ private:
             ->setPerformanceMode(mLowDelay ? oboe::PerformanceMode::LowLatency : oboe::PerformanceMode::None)
             ->setSharingMode(oboe::SharingMode::Shared)
             ->setFormat(oboe::AudioFormat::Float)
-            ->setChannelCount(oboe::ChannelCount::Mono)
+            ->setChannelCount(oboe::ChannelCount::Stereo)
             ->setUsage(oboe::Usage::Media)
             ->setContentType(oboe::ContentType::Music)
             ->setDataCallback(this)
