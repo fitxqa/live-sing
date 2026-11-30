@@ -759,6 +759,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { onClick(this) }
             }
         row.addView(small(if (previewUri == item.uri) "Stop" else "Play") { b -> togglePreview(item.uri, b) })
+        row.addView(small("TikTok") { shareToTikTok(item) })
         row.addView(small("Share") { shareRecording(item.uri) })
         row.addView(small("Delete") { deleteRecording(item) })
         wrap.addView(row)
@@ -796,6 +797,51 @@ class MainActivity : AppCompatActivity() {
             .putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         startActivity(Intent.createChooser(send, "Share recording"))
+    }
+
+    private val tiktokPackages = listOf(
+        "com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.zhiliaoapp.musically.go",
+        "com.tiktok.lite.go", "com.ss.android.ugc.aweme"
+    )
+
+    private fun installedTikTok(): String? = tiktokPackages.firstOrNull {
+        try { packageManager.getPackageInfo(it, 0); true } catch (_: Exception) { false }
+    }
+
+    private fun shareToTikTok(item: RecItem) {
+        if (Build.VERSION.SDK_INT < 29) { toast("Needs Android 10 or newer"); return }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        val label = TextView(this).apply { text = "Making video for TikTok… 0%"; textSize = 14f }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(8))
+            addView(label); addView(bar)
+        }
+        val dlg = AlertDialog.Builder(this).setView(box).setCancelable(false).show()
+        val title = item.name.removeSuffix(".m4a")
+        Thread {
+            try {
+                val video = VideoMaker.make(this, item.uri, title) { pct ->
+                    runOnUiThread { bar.progress = pct; label.text = "Making video for TikTok… $pct%" }
+                }
+                runOnUiThread {
+                    dlg.dismiss()
+                    val send = Intent(Intent.ACTION_SEND)
+                        .setType("video/mp4")
+                        .putExtra(Intent.EXTRA_STREAM, video)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val pkg = installedTikTok()
+                    if (pkg != null) {
+                        send.setPackage(pkg)
+                        try { startActivity(send); return@runOnUiThread } catch (_: Exception) { send.setPackage(null) }
+                    }
+                    toast("Video saved in Movies/LiveSing")
+                    startActivity(Intent.createChooser(send, "Share video"))
+                }
+            } catch (e: Exception) {
+                runOnUiThread { dlg.dismiss(); toast("Couldn't make video: ${e.message ?: "error"}") }
+            }
+        }.start()
     }
 
     private fun deleteRecording(item: RecItem) {
@@ -859,8 +905,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openTikTok() {
-        val pkgs = listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.zhiliaoapp.musically.go")
-        for (p in pkgs) {
+        for (p in tiktokPackages) {
             val i = packageManager.getLaunchIntentForPackage(p)
             if (i != null) { startActivity(i); return }
         }
