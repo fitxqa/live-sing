@@ -4,29 +4,24 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.Intent
-import android.content.res.ColorStateList
-import android.media.projection.MediaProjectionManager
-import android.os.Build
-import android.os.SystemClock
-import android.provider.MediaStore
-import android.view.Gravity
-import android.widget.LinearLayout
-import com.google.android.material.button.MaterialButton
-import com.google.android.material.materialswitch.MaterialSwitch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
@@ -37,7 +32,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -45,8 +42,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
 import java.net.URLEncoder
-import kotlin.math.pow
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -56,94 +56,79 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etQuery: EditText
     private lateinit var tvHeadset: TextView
     private lateinit var tvSong: TextView
-    private lateinit var tvPrev: TextView
-    private lateinit var tvCur: TextView
-    private lateinit var tvNext: TextView
     private lateinit var tvTimeCur: TextView
     private lateinit var tvTimeDur: TextView
-    private lateinit var tvKey: TextView
     private lateinit var seek: SeekBar
     private lateinit var musicBar: SeekBar
-    private lateinit var micLevel: ProgressBar
     private lateinit var btnPlay: Button
-    private lateinit var btnMic: Button
+    private lateinit var btnModeZero: MaterialButton
+    private lateinit var btnModeFx: MaterialButton
+    private lateinit var fxBox: LinearLayout
+    private lateinit var btnRecord: MaterialButton
+    private lateinit var prefs: SharedPreferences
+    private lateinit var audioManager: AudioManager
 
     private val engine = VoiceEngine()
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var audioManager: AudioManager
 
     private var mode = Mode.NONE
+    private var fxMode = false
     private var player: MediaPlayer? = null
-    private var lyrics: List<LrcLine> = emptyList()
-    private var lastLyricIndex = -2
-    private var keySemis = 0
     private var userSeeking = false
     private var curMs = 0L
     private var durMs = 0L
     private var isPlaying = false
-
     private var embedVideoId: String? = null
     private var forcePage = false
 
-    private lateinit var prefs: android.content.SharedPreferences
-    private lateinit var tvMicState: TextView
-    private lateinit var tvRecTime: TextView
-    private lateinit var btnRecord: Button
-    private lateinit var swAutoRec: MaterialSwitch
-    private lateinit var recList: LinearLayout
-    private val presetButtons = LinkedHashMap<String, MaterialButton>()
-    private val sliders = HashMap<String, SeekBar>()
-    private val switches = HashMap<String, MaterialSwitch>()
-    private var applyingPreset = false
-    private var previewPlayer: MediaPlayer? = null
-    private var previewUri: Uri? = null
     private var wasRecording = false
     private var tickCount = 0
+    private var previewPlayer: MediaPlayer? = null
+    private var previewUri: Uri? = null
+    private var recListBox: LinearLayout? = null
+    private var afterMic: (() -> Unit)? = null
 
-    // ---------- file pickers / permission ----------
+    // ---------- launchers ----------
 
     private val pickSong = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) loadLocalSong(uri)
     }
 
-    private val pickLyrics = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) loadLyrics(uri)
+    private val askMic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        val next = afterMic
+        afterMic = null
+        if (ok) next?.invoke() else toast("Microphone permission is needed")
     }
 
-    private val askMic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (ok) startMicChecked() else toast("Microphone permission is needed to sing")
+    private val askNotif = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val askProjection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val data = r.data
+        if (r.resultCode == RESULT_OK && data != null) startRecorder(r.resultCode, data)
+        else toast("Recording needs the \"Start now\" permission")
     }
 
     // ---------- lifecycle ----------
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        prefs = getSharedPreferences("settings", MODE_PRIVATE)
 
         web = findViewById(R.id.web)
         etQuery = findViewById(R.id.etQuery)
         tvHeadset = findViewById(R.id.tvHeadset)
         tvSong = findViewById(R.id.tvSong)
-        tvPrev = findViewById(R.id.tvPrev)
-        tvCur = findViewById(R.id.tvCur)
-        tvNext = findViewById(R.id.tvNext)
         tvTimeCur = findViewById(R.id.tvTimeCur)
         tvTimeDur = findViewById(R.id.tvTimeDur)
-        tvKey = findViewById(R.id.tvKey)
         seek = findViewById(R.id.seek)
-        micLevel = findViewById(R.id.micLevel)
         btnPlay = findViewById(R.id.btnPlay)
-        btnMic = findViewById(R.id.btnMic)
-        tvMicState = findViewById(R.id.tvMicState)
-        tvRecTime = findViewById(R.id.tvRecTime)
+        btnModeZero = findViewById(R.id.btnModeZero)
+        btnModeFx = findViewById(R.id.btnModeFx)
+        fxBox = findViewById(R.id.fxBox)
         btnRecord = findViewById(R.id.btnRecord)
-        swAutoRec = findViewById(R.id.swAutoRec)
-        recList = findViewById(R.id.recList)
-        prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        engine.s = VoiceSettings.load(prefs)
 
         setupWebView()
 
@@ -152,12 +137,9 @@ class MainActivity : AppCompatActivity() {
             if (actionId == EditorInfo.IME_ACTION_GO) { goSearch(); true } else false
         }
         findViewById<Button>(R.id.btnFile).setOnClickListener { pickSong.launch(arrayOf("audio/*")) }
-        findViewById<Button>(R.id.btnLrc).setOnClickListener { pickLyrics.launch(arrayOf("*/*")) }
-
         btnPlay.setOnClickListener { togglePlay() }
         findViewById<Button>(R.id.btnBack).setOnClickListener { seekBy(-10) }
         findViewById<Button>(R.id.btnFwd).setOnClickListener { seekBy(10) }
-
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
                 if (fromUser && durMs > 0) tvTimeCur.text = fmt(durMs * p / 1000)
@@ -169,19 +151,30 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        val musicBox = findViewById<LinearLayout>(R.id.musicBox)
-        musicBar = addSlider(musicBox, "🎵 Music", prefs.getInt("music", 60), { it.toString() }) {
+        musicBar = addSlider(findViewById(R.id.musicBox), "🎵 Music", prefs.getInt("music", 60)) {
             applyMusicVolume(); prefs.edit().putInt("music", it).apply()
         }
-        setupVoiceUi()
-        setupRecordingUi()
 
-        findViewById<Button>(R.id.btnKeyDown).setOnClickListener { changeKey(-1) }
-        findViewById<Button>(R.id.btnKeyUp).setOnClickListener { changeKey(1) }
-
-        btnMic.setOnClickListener {
-            if (engine.isRunning) stopMic() else requestMic()
+        engine.voice = prefs.getInt("voice", 60)
+        engine.reverb = prefs.getInt("reverb", 25)
+        fxBox.addView(TextView(this).apply {
+            text = "Mute the mic inside TikTok in this mode"
+            textSize = 11f
+            setTextColor(Color.parseColor("#777777"))
+        })
+        addSlider(fxBox, "🎤 Voice", engine.voice) {
+            engine.voice = it; engine.apply(); prefs.edit().putInt("voice", it).apply()
         }
+        addSlider(fxBox, "✨ Reverb", engine.reverb) {
+            engine.reverb = it; engine.apply(); prefs.edit().putInt("reverb", it).apply()
+        }
+
+        btnModeZero.setOnClickListener { setFxMode(false) }
+        btnModeFx.setOnClickListener { setFxMode(true) }
+        showMode(false)
+
+        btnRecord.setOnClickListener { onRecordClick() }
+        findViewById<Button>(R.id.btnRecordings).setOnClickListener { showRecordings() }
         findViewById<Button>(R.id.btnLive).setOnClickListener { showLiveHelp() }
 
         audioManager.registerAudioDeviceCallback(deviceCallback, handler)
@@ -198,6 +191,55 @@ class MainActivity : AppCompatActivity() {
         player = null
         web.destroy()
         super.onDestroy()
+    }
+
+    // ---------- singing mode ----------
+
+    private fun showMode(fx: Boolean) {
+        fxMode = fx
+        fxBox.visibility = if (fx) View.VISIBLE else View.GONE
+        val orange = ContextCompat.getColor(this, R.color.orange)
+        for ((b, on) in listOf(btnModeZero to !fx, btnModeFx to fx)) {
+            b.strokeWidth = dp(if (on) 2 else 1)
+            b.strokeColor = ColorStateList.valueOf(if (on) orange else Color.parseColor("#DDDDDD"))
+            b.setTextColor(if (on) orange else Color.parseColor("#555555"))
+        }
+    }
+
+    private fun setFxMode(fx: Boolean) {
+        if (RecState.recording) { toast("Stop recording first"); return }
+        if (!fx) {
+            engine.stop()
+            showMode(false)
+            return
+        }
+        withMic { confirmHeadsetThen { startFx() } }
+    }
+
+    private fun startFx() {
+        if (engine.start()) showMode(true)
+        else { toast("Couldn't open the microphone. Close other apps using it."); showMode(false) }
+    }
+
+    private fun withMic(next: () -> Unit) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) next()
+        else { afterMic = next; askMic.launch(Manifest.permission.RECORD_AUDIO) }
+    }
+
+    private fun confirmHeadsetThen(next: () -> Unit) {
+        when (headsetType()) {
+            HEADSET_WIRED -> next()
+            HEADSET_BT -> AlertDialog.Builder(this)
+                .setTitle("Bluetooth headphones")
+                .setMessage("Bluetooth adds delay. Wired headphones are best for effects mode.")
+                .setPositiveButton("Continue") { _, _ -> next() }
+                .setNegativeButton("Cancel", null).show()
+            else -> AlertDialog.Builder(this)
+                .setTitle("No headphones")
+                .setMessage("Plug in wired headphones first, or the speaker will howl into the mic.")
+                .setPositiveButton("Continue anyway") { _, _ -> next() }
+                .setNegativeButton("Cancel", null).show()
+        }
     }
 
     // ---------- YouTube ----------
@@ -218,7 +260,6 @@ class MainActivity : AppCompatActivity() {
                     if (id != null) handler.post { loadEmbed(id) }
                 }
             }
-
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
                 if (embedVideoId == null) view.evaluateJavascript(PAGE_CONTROL_JS, null)
@@ -229,10 +270,11 @@ class MainActivity : AppCompatActivity() {
     private fun goSearch() {
         val text = etQuery.text.toString().trim()
         if (text.isEmpty()) { toast("Type a song name or paste a YouTube link"); return }
-        hideKeyboard()
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(etQuery.windowToken, 0)
         stopLocal()
         mode = Mode.YOUTUBE
         web.visibility = View.VISIBLE
+        tvSong.visibility = View.GONE
         forcePage = false
         val id = youtubeId(text)
         when {
@@ -240,9 +282,8 @@ class MainActivity : AppCompatActivity() {
             text.startsWith("http") -> { embedVideoId = null; web.loadUrl(text) }
             else -> {
                 embedVideoId = null
-                val q = URLEncoder.encode("$text karaoke", "UTF-8")
-                web.loadUrl("https://m.youtube.com/results?search_query=$q")
-                tvSong.text = "Tap a karaoke video to play it"
+                web.loadUrl("https://m.youtube.com/results?search_query=" + URLEncoder.encode("$text karaoke", "UTF-8"))
+                toast("Tap a karaoke video to play it")
             }
         }
     }
@@ -251,10 +292,9 @@ class MainActivity : AppCompatActivity() {
         embedVideoId = id
         mode = Mode.YOUTUBE
         web.visibility = View.VISIBLE
-        val vol = musicBar.progress
-        val html = EMBED_HTML.replace("__ID__", id).replace("__VOL__", vol.toString())
-        web.loadDataWithBaseURL(EMBED_ORIGIN + "/", html, "text/html", "utf-8", null)
-        tvSong.text = "YouTube karaoke"
+        tvSong.visibility = View.GONE
+        val html = EMBED_HTML.replace("__ID__", id).replace("__VOL__", musicBar.progress.toString())
+        web.loadDataWithBaseURL("$EMBED_ORIGIN/", html, "text/html", "utf-8", null)
     }
 
     inner class Bridge {
@@ -262,7 +302,7 @@ class MainActivity : AppCompatActivity() {
         fun onYtError(code: Int) {
             runOnUiThread {
                 val id = embedVideoId ?: return@runOnUiThread
-                toast("This video won't play inside the app – opening YouTube page")
+                toast("Opening the YouTube page for this video")
                 embedVideoId = null
                 forcePage = true
                 web.loadUrl("https://m.youtube.com/watch?v=$id")
@@ -280,6 +320,7 @@ class MainActivity : AppCompatActivity() {
         stopLocal()
         web.loadUrl("about:blank")
         web.visibility = View.GONE
+        tvSong.visibility = View.VISIBLE
         embedVideoId = null
         try {
             val mp = MediaPlayer()
@@ -290,8 +331,10 @@ class MainActivity : AppCompatActivity() {
             mode = Mode.LOCAL
             durMs = mp.duration.toLong()
             applyMusicVolume()
-            tvSong.text = displayName(uri) ?: "Phone song"
-            playLocal()
+            tvSong.text = "🎵 " + (displayName(uri)?.substringBeforeLast('.') ?: "Phone song")
+            mp.start()
+            isPlaying = true
+            btnPlay.text = "Pause"
         } catch (e: Exception) {
             player = null
             mode = Mode.NONE
@@ -306,61 +349,14 @@ class MainActivity : AppCompatActivity() {
         btnPlay.text = "Play"
     }
 
-    private fun playLocal() {
-        val mp = player ?: return
-        mp.start()
-        applyPitch()
-        isPlaying = true
-        btnPlay.text = "Pause"
-    }
-
-    private fun applyPitch() {
-        val mp = player ?: return
-        if (!mp.isPlaying) return
-        try {
-            val pitch = 2.0.pow(keySemis / 12.0).toFloat()
-            mp.playbackParams = mp.playbackParams.setPitch(pitch).setSpeed(1f)
-        } catch (_: Exception) {}
-    }
-
-    private fun changeKey(d: Int) {
-        keySemis = (keySemis + d).coerceIn(-6, 6)
-        tvKey.text = if (keySemis > 0) "+$keySemis" else "$keySemis"
-        if (mode == Mode.YOUTUBE) toast("Key change works for phone songs only")
-        applyPitch()
-    }
-
-    // ---------- lyrics ----------
-
-    private fun loadLyrics(uri: Uri) {
-        try {
-            val text = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
-            lyrics = Lrc.parse(text)
-            lastLyricIndex = -2
-            if (lyrics.isEmpty()) toast("No timed lyrics found (needs an .lrc file)")
-            else toast("Lyrics loaded: ${lyrics.size} lines")
-        } catch (e: Exception) {
-            toast("Can't read lyrics file")
-        }
-    }
-
-    private fun updateLyrics() {
-        if (lyrics.isEmpty()) return
-        val i = Lrc.indexAt(lyrics, curMs)
-        if (i == lastLyricIndex) return
-        lastLyricIndex = i
-        tvPrev.text = lyrics.getOrNull(i - 1)?.text ?: ""
-        tvCur.text = lyrics.getOrNull(i)?.text ?: "♪"
-        tvNext.text = lyrics.getOrNull(i + 1)?.text ?: ""
-    }
-
     // ---------- transport ----------
 
     private fun togglePlay() {
         when (mode) {
             Mode.LOCAL -> {
                 val mp = player ?: return
-                if (mp.isPlaying) { mp.pause(); isPlaying = false; btnPlay.text = "Play" } else playLocal()
+                if (mp.isPlaying) { mp.pause(); isPlaying = false; btnPlay.text = "Play" }
+                else { mp.start(); isPlaying = true; btnPlay.text = "Pause" }
             }
             Mode.YOUTUBE -> js("toggle")
             Mode.NONE -> toast("Pick a song first")
@@ -382,7 +378,6 @@ class MainActivity : AppCompatActivity() {
             Mode.NONE -> {}
         }
         curMs = ms
-        lastLyricIndex = -2
     }
 
     private fun applyMusicVolume() {
@@ -395,30 +390,21 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             when (mode) {
                 Mode.LOCAL -> player?.let {
-                    try {
-                        curMs = it.currentPosition.toLong()
-                        durMs = it.duration.toLong()
-                    } catch (_: Exception) {}
+                    try { curMs = it.currentPosition.toLong(); durMs = it.duration.toLong() } catch (_: Exception) {}
                     showTime()
                 }
-                Mode.YOUTUBE -> web.evaluateJavascript(
-                    "(typeof ctlTime=='function')?ctlTime():'0,0,0'"
-                ) { r ->
+                Mode.YOUTUBE -> web.evaluateJavascript("(typeof ctlTime=='function')?ctlTime():'0,0,0'") { r ->
                     val parts = r.trim('"').split(",")
                     if (parts.size == 3) {
                         curMs = ((parts[0].toDoubleOrNull() ?: 0.0) * 1000).toLong()
                         durMs = ((parts[1].toDoubleOrNull() ?: 0.0) * 1000).toLong()
                         val playing = parts[2] == "1"
-                        if (playing != isPlaying) {
-                            isPlaying = playing
-                            btnPlay.text = if (playing) "Pause" else "Play"
-                        }
+                        if (playing != isPlaying) { isPlaying = playing; btnPlay.text = if (playing) "Pause" else "Play" }
                         showTime()
                     }
                 }
                 Mode.NONE -> {}
             }
-            updateMicMeter()
             updateRecording()
             if (++tickCount % 5 == 0) engine.tune()
             handler.postDelayed(this, 200)
@@ -431,216 +417,9 @@ class MainActivity : AppCompatActivity() {
             seek.progress = if (durMs > 0) (curMs * 1000 / durMs).toInt() else 0
         }
         tvTimeDur.text = fmt(durMs)
-        updateLyrics()
-    }
-
-    // ---------- mic ----------
-
-    private fun requestMic() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED) startMicChecked()
-        else askMic.launch(Manifest.permission.RECORD_AUDIO)
-    }
-
-    private fun startMicChecked() {
-        when (headsetType()) {
-            HEADSET_WIRED -> startMic()
-            HEADSET_BT -> AlertDialog.Builder(this)
-                .setTitle("Bluetooth headphones")
-                .setMessage("Bluetooth adds delay, so your voice will sound late. Wired headphones work best.")
-                .setPositiveButton("Start anyway") { _, _ -> startMic() }
-                .setNegativeButton("Cancel", null).show()
-            else -> AlertDialog.Builder(this)
-                .setTitle("No headphones")
-                .setMessage("Without headphones the speaker sound goes back into the mic and makes a loud howl. Plug in wired headphones first.")
-                .setPositiveButton("Start anyway") { _, _ -> startMic() }
-                .setNegativeButton("Cancel", null).show()
-        }
-    }
-
-    private fun startMic() {
-        engine.s.save(prefs)
-        if (engine.start()) {
-            btnMic.text = "Mic ON – tap to stop"
-            btnMic.setTextColor(ContextCompat.getColor(this, R.color.orange))
-        } else toast("Couldn't open the microphone. Close other apps using it and try again.")
-    }
-
-    private fun stopMic() {
-        engine.stop()
-        btnMic.text = "Mic OFF – tap to start"
-        btnMic.setTextColor(ContextCompat.getColor(this, R.color.orange))
-    }
-
-    private fun updateMicMeter() {
-        if (!engine.isRunning) {
-            micLevel.progress = 0
-            tvMicState.text = "Mic off"
-            tvMicState.setTextColor(Color.parseColor("#777777"))
-            return
-        }
-        val lv = engine.level
-        micLevel.progress = (lv * 400).toInt().coerceIn(0, 100)
-        when {
-            lv < 0.004f -> { tvMicState.text = "Listening…"; tvMicState.setTextColor(Color.parseColor("#777777")) }
-            lv < 0.015f -> { tvMicState.text = "Too soft"; tvMicState.setTextColor(Color.parseColor("#E65100")) }
-            lv > 0.30f -> { tvMicState.text = "Too loud"; tvMicState.setTextColor(Color.parseColor("#C62828")) }
-            else -> { tvMicState.text = "Good level"; tvMicState.setTextColor(Color.parseColor("#2E7D32")) }
-        }
-    }
-
-    // ---------- voice effects ----------
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-
-    private fun addSlider(
-        parent: LinearLayout, label: String, value: Int,
-        show: (Int) -> String, onChange: (Int) -> Unit
-    ): SeekBar {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(2), 0, dp(2))
-        }
-        val tv = TextView(this).apply { text = label; textSize = 13f }
-        row.addView(tv, LinearLayout.LayoutParams(dp(78), LinearLayout.LayoutParams.WRAP_CONTENT))
-        val bar = SeekBar(this).apply { max = 100; progress = value }
-        row.addView(bar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        val v = TextView(this).apply { text = show(value); textSize = 13f; gravity = Gravity.END }
-        row.addView(v, LinearLayout.LayoutParams(dp(34), LinearLayout.LayoutParams.WRAP_CONTENT))
-        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
-                v.text = show(p); onChange(p)
-            }
-            override fun onStartTrackingTouch(s: SeekBar) {}
-            override fun onStopTrackingTouch(s: SeekBar) {}
-        })
-        parent.addView(row)
-        return bar
-    }
-
-    private fun dbLabel(v: Int): String {
-        val db = Math.round((v - 50) / 50f * 9f)
-        return if (db > 0) "+$db" else "$db"
-    }
-
-    private fun setupVoiceUi() {
-        val s = engine.s
-        // Preset buttons, 2 per row
-        val presetBox = findViewById<LinearLayout>(R.id.presetBox)
-        val names = VoiceSettings.PRESETS.keys.toList() + "Custom"
-        var row: LinearLayout? = null
-        names.forEachIndexed { i, name ->
-            if (i % 2 == 0) {
-                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                presetBox.addView(row)
-            }
-            val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                text = name
-                textSize = 13f
-                setOnClickListener { selectPreset(name) }
-            }
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            if (i % 2 == 1) lp.marginStart = dp(6)
-            row!!.addView(b, lp)
-            presetButtons[name] = b
-        }
-
-        val box = findViewById<LinearLayout>(R.id.sliderBox)
-        val pct: (Int) -> String = { it.toString() }
-        sliders["voice"] = addSlider(box, "🎤 Voice", s.voice, pct) { s.voice = it; voiceChanged() }
-        sliders["reverb"] = addSlider(box, "✨ Reverb", s.reverb, pct) { s.reverb = it; voiceChanged() }
-        sliders["room"] = addSlider(box, "🏛 Room size", s.room, pct) { s.room = it; voiceChanged() }
-        sliders["echo"] = addSlider(box, "〰 Echo", s.echo, pct) { s.echo = it; voiceChanged() }
-        sliders["bass"] = addSlider(box, "🔈 Bass", s.bass, ::dbLabel) { s.bass = it; voiceChanged() }
-        sliders["treble"] = addSlider(box, "🔔 Treble", s.treble, ::dbLabel) { s.treble = it; voiceChanged() }
-
-        val tb = findViewById<LinearLayout>(R.id.toggleBox)
-        switches["auto"] = addToggle(tb, "Auto level", "Keeps soft and loud notes even", s.autoLevel) { s.autoLevel = it; voiceChanged() }
-        switches["noise"] = addToggle(tb, "Noise cut", "Silences room noise between lines", s.noiseCut) { s.noiseCut = it; voiceChanged() }
-        switches["clarity"] = addToggle(tb, "Clarity", "Brighter, clearer words", s.clarity) { s.clarity = it; voiceChanged() }
-        switches["low"] = addToggle(tb, "Low delay mode", "Fastest monitoring in headphones", s.lowDelay) {
-            s.lowDelay = it; s.save(prefs); engine.restart()
-        }
-        highlightPreset(s.preset)
-        engine.apply()
-    }
-
-    private fun addToggle(parent: LinearLayout, title: String, sub: String, on: Boolean, onChange: (Boolean) -> Unit): MaterialSwitch {
-        val sw = MaterialSwitch(this).apply {
-            text = "$title\n$sub"
-            textSize = 13f
-            isChecked = on
-            setOnCheckedChangeListener { _, c -> onChange(c) }
-        }
-        parent.addView(sw, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        return sw
-    }
-
-    private fun voiceChanged() {
-        if (!applyingPreset && engine.s.preset != "Custom") {
-            engine.s.preset = "Custom"
-            highlightPreset("Custom")
-        }
-        engine.apply()
-        engine.s.save(prefs)
-    }
-
-    private fun selectPreset(name: String) {
-        val p = VoiceSettings.PRESETS[name]
-        if (p == null) { highlightPreset("Custom"); engine.s.preset = "Custom"; engine.s.save(prefs); return }
-        applyingPreset = true
-        val s = engine.s
-        s.voice = p.voice; s.reverb = p.reverb; s.room = p.room; s.echo = p.echo
-        s.bass = p.bass; s.treble = p.treble
-        s.autoLevel = p.autoLevel; s.noiseCut = p.noiseCut; s.clarity = p.clarity
-        s.preset = name
-        sliders["voice"]?.progress = s.voice
-        sliders["reverb"]?.progress = s.reverb
-        sliders["room"]?.progress = s.room
-        sliders["echo"]?.progress = s.echo
-        sliders["bass"]?.progress = s.bass
-        sliders["treble"]?.progress = s.treble
-        switches["auto"]?.isChecked = s.autoLevel
-        switches["noise"]?.isChecked = s.noiseCut
-        switches["clarity"]?.isChecked = s.clarity
-        applyingPreset = false
-        highlightPreset(name)
-        engine.apply()
-        s.save(prefs)
-    }
-
-    private fun highlightPreset(name: String) {
-        val orange = ContextCompat.getColor(this, R.color.orange)
-        for ((n, b) in presetButtons) {
-            if (n == name) {
-                b.strokeWidth = dp(2)
-                b.strokeColor = ColorStateList.valueOf(orange)
-                b.setTextColor(orange)
-            } else {
-                b.strokeWidth = dp(1)
-                b.strokeColor = ColorStateList.valueOf(Color.parseColor("#DDDDDD"))
-                b.setTextColor(Color.parseColor("#444444"))
-            }
-        }
     }
 
     // ---------- recording ----------
-
-    private val askProjection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-        val data = r.data
-        if (r.resultCode == RESULT_OK && data != null) startRecorder(r.resultCode, data)
-        else toast("Recording needs the \"Start now\" permission")
-    }
-
-    private val askNotif = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
-
-    private fun setupRecordingUi() {
-        swAutoRec.isChecked = prefs.getBoolean("autoRec", true)
-        swAutoRec.setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("autoRec", c).apply() }
-        btnRecord.setOnClickListener { onRecordClick() }
-        loadRecordings()
-    }
 
     private fun onRecordClick() {
         if (RecState.recording) {
@@ -653,43 +432,37 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        val mpm = getSystemService(MediaProjectionManager::class.java)
-        askProjection.launch(mpm.createScreenCaptureIntent())
+        val launch = {
+            val mpm = getSystemService(MediaProjectionManager::class.java)
+            askProjection.launch(mpm.createScreenCaptureIntent())
+        }
+        if (fxMode) launch() else withMic(launch)
     }
 
     private fun startRecorder(code: Int, data: Intent) {
-        val title = tvSong.text?.toString()?.takeIf { it.isNotBlank() && !it.startsWith("Pick") && !it.startsWith("Tap") } ?: "Live Sing"
+        val raw = if (mode == Mode.LOCAL) tvSong.text.toString().removePrefix("🎵 ") else "Live Sing"
         val i = Intent(this, RecorderService::class.java)
             .putExtra(RecorderService.EXTRA_CODE, code)
             .putExtra(RecorderService.EXTRA_DATA, data)
-            .putExtra(RecorderService.EXTRA_TITLE, title.substringBeforeLast('.'))
+            .putExtra(RecorderService.EXTRA_TITLE, raw)
+            .putExtra(RecorderService.EXTRA_WITH_MIC, !fxMode)
         ContextCompat.startForegroundService(this, i)
-        // Use the capture-safe audio path while recording.
-        engine.capturable = true
-        engine.restart()
-        if (swAutoRec.isChecked && mode != Mode.NONE) {
-            handler.postDelayed({
-                seekToMs(0)
-                if (!isPlaying) togglePlay()
-            }, 700)
-        }
+        if (fxMode) { engine.capturable = true; engine.restart() }
+        if (mode != Mode.NONE) handler.postDelayed({ seekToMs(0); if (!isPlaying) togglePlay() }, 700)
     }
 
     private fun updateRecording() {
         val rec = RecState.recording
         if (rec) {
             val sec = (SystemClock.elapsedRealtime() - RecState.startMs) / 1000
-            tvRecTime.text = "%02d:%02d".format(sec / 60, sec % 60)
-            if (btnRecord.text.toString() != "Saving…") btnRecord.text = "⏹ Stop"
+            if (btnRecord.text.toString() != "Saving…") btnRecord.text = "⏹ Stop  %02d:%02d".format(sec / 60, sec % 60)
         }
         if (wasRecording && !rec) {
             btnRecord.text = "⏺ Record"
-            tvRecTime.text = "00:00"
-            engine.capturable = false
-            engine.restart()
+            if (engine.capturable) { engine.capturable = false; engine.restart() }
             RecState.error?.let { toast(it); RecState.error = null }
-            if (RecState.lastSaved != null) { toast("Saved to Music/LiveSing"); RecState.lastSaved = null }
-            loadRecordings()
+            if (RecState.lastSaved != null) { toast("Saved in My recordings"); RecState.lastSaved = null }
+            recListBox?.let { fillRecordings(it) }
         } else if (!rec && btnRecord.text.toString() == "Saving…") {
             btnRecord.text = "⏺ Record"
             RecState.error?.let { toast(it); RecState.error = null }
@@ -699,73 +472,76 @@ class MainActivity : AppCompatActivity() {
 
     private data class RecItem(val uri: Uri, val name: String, val date: Long, val durMs: Long)
 
-    private fun loadRecordings() {
-        recList.removeAllViews()
+    private fun queryRecordings(): List<RecItem> {
         val items = mutableListOf<RecItem>()
-        if (Build.VERSION.SDK_INT >= 29) {
-            try {
-                val col = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                val proj = arrayOf(
-                    MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME,
-                    MediaStore.Audio.Media.DATE_ADDED, MediaStore.Audio.Media.DURATION
-                )
-                contentResolver.query(
-                    col, proj, "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?",
-                    arrayOf("Music/LiveSing%"), "${MediaStore.Audio.Media.DATE_ADDED} DESC"
-                )?.use { c ->
-                    while (c.moveToNext()) {
-                        val id = c.getLong(0)
-                        items.add(RecItem(ContentUris.withAppendedId(col, id), c.getString(1) ?: "Recording",
-                            c.getLong(2) * 1000, c.getLong(3)))
-                    }
+        if (Build.VERSION.SDK_INT < 29) return items
+        try {
+            val col = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val proj = arrayOf(
+                MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.DATE_ADDED, MediaStore.Audio.Media.DURATION
+            )
+            contentResolver.query(col, proj, "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?",
+                arrayOf("Music/LiveSing%"), "${MediaStore.Audio.Media.DATE_ADDED} DESC")?.use { c ->
+                while (c.moveToNext()) {
+                    items.add(RecItem(ContentUris.withAppendedId(col, c.getLong(0)), c.getString(1) ?: "Recording",
+                        c.getLong(2) * 1000, c.getLong(3)))
                 }
-            } catch (_: Exception) {}
-        }
+            }
+        } catch (_: Exception) {}
+        return items
+    }
+
+    private fun showRecordings() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8)) }
+        val scroll = ScrollView(this).apply { addView(box) }
+        recListBox = box
+        fillRecordings(box)
+        AlertDialog.Builder(this)
+            .setTitle("My recordings")
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .setOnDismissListener { recListBox = null; stopPreview() }
+            .show()
+    }
+
+    private fun fillRecordings(box: LinearLayout) {
+        box.removeAllViews()
+        val items = queryRecordings()
         if (items.isEmpty()) {
-            recList.addView(TextView(this).apply {
-                text = "No recordings yet"
-                textSize = 13f
-                setTextColor(Color.parseColor("#777777"))
-                setPadding(dp(10), dp(10), dp(10), dp(10))
+            box.addView(TextView(this).apply {
+                text = "No recordings yet"; textSize = 14f
+                setTextColor(Color.parseColor("#777777")); setPadding(dp(12), dp(12), dp(12), dp(12))
             })
             return
         }
         val df = SimpleDateFormat("d MMM, h:mm a", Locale.getDefault())
-        items.forEachIndexed { idx, item -> recList.addView(recRow(item, df, idx < items.size - 1)) }
-    }
-
-    private fun recRow(item: RecItem, df: SimpleDateFormat, divider: Boolean): View {
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(4), dp(4), dp(4))
-        }
-        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        texts.addView(TextView(this).apply {
-            text = item.name.removeSuffix(".m4a"); textSize = 13f; maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setTextColor(Color.parseColor("#222222"))
-        })
-        texts.addView(TextView(this).apply {
-            text = "${df.format(Date(item.date))} · ${fmt(item.durMs)}"; textSize = 11f
-            setTextColor(Color.parseColor("#777777"))
-        })
-        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        fun small(label: String, onClick: (MaterialButton) -> Unit): MaterialButton =
-            MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+        for (item in items) {
+            val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(6), dp(8), dp(6)) }
+            wrap.addView(TextView(this).apply {
+                text = item.name.removeSuffix(".m4a"); textSize = 14f; maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setTextColor(Color.parseColor("#222222"))
+            })
+            wrap.addView(TextView(this).apply {
+                text = "${df.format(Date(item.date))} · ${fmt(item.durMs)}"; textSize = 11f
+                setTextColor(Color.parseColor("#777777"))
+            })
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            fun small(label: String, onClick: () -> Unit) = MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
                 text = label; textSize = 12f; minWidth = 0; minimumWidth = 0
                 setPadding(dp(8), 0, dp(8), 0)
-                setOnClickListener { onClick(this) }
+                setOnClickListener { onClick() }
             }
-        row.addView(small(if (previewUri == item.uri) "Stop" else "Play") { b -> togglePreview(item.uri, b) })
-        row.addView(small("TikTok") { shareToTikTok(item) })
-        row.addView(small("Share") { shareRecording(item.uri) })
-        row.addView(small("Delete") { deleteRecording(item) })
-        wrap.addView(row)
-        if (divider) wrap.addView(View(this).apply { setBackgroundColor(Color.parseColor("#EEEEEE")) },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
-        return wrap
+            row.addView(small(if (previewUri == item.uri) "■ Stop" else "▶ Play") { togglePreview(item.uri) })
+            row.addView(small("TikTok") { shareToTikTok(item) })
+            row.addView(small("Share") { shareRecording(item.uri) })
+            row.addView(small("Delete") { deleteRecording(item) })
+            wrap.addView(row)
+            box.addView(wrap)
+            box.addView(View(this).apply { setBackgroundColor(Color.parseColor("#EEEEEE")) },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
+        }
     }
 
     private fun stopPreview() {
@@ -774,30 +550,43 @@ class MainActivity : AppCompatActivity() {
         previewUri = null
     }
 
-    private fun togglePreview(uri: Uri, b: MaterialButton) {
-        if (previewUri == uri) { stopPreview(); b.text = "Play"; return }
-        stopPreview()
-        try {
-            val mp = MediaPlayer()
-            mp.setDataSource(this, uri)
-            mp.setOnCompletionListener { stopPreview(); loadRecordings() }
-            mp.prepare()
-            mp.start()
-            previewPlayer = mp
-            previewUri = uri
-            loadRecordings()
-        } catch (e: Exception) {
-            toast("Can't play this recording")
+    private fun togglePreview(uri: Uri) {
+        if (previewUri == uri) stopPreview()
+        else {
+            stopPreview()
+            try {
+                val mp = MediaPlayer()
+                mp.setDataSource(this, uri)
+                mp.setOnCompletionListener { stopPreview(); recListBox?.let { fillRecordings(it) } }
+                mp.prepare()
+                mp.start()
+                previewPlayer = mp
+                previewUri = uri
+            } catch (e: Exception) { toast("Can't play this recording") }
         }
+        recListBox?.let { fillRecordings(it) }
     }
 
     private fun shareRecording(uri: Uri) {
-        val send = Intent(Intent.ACTION_SEND)
-            .setType("audio/mp4")
-            .putExtra(Intent.EXTRA_STREAM, uri)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val send = Intent(Intent.ACTION_SEND).setType("audio/mp4")
+            .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         startActivity(Intent.createChooser(send, "Share recording"))
     }
+
+    private fun deleteRecording(item: RecItem) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete recording?")
+            .setMessage(item.name.removeSuffix(".m4a"))
+            .setPositiveButton("Delete") { _, _ ->
+                if (previewUri == item.uri) stopPreview()
+                try { contentResolver.delete(item.uri, null, null) } catch (_: Exception) { toast("Couldn't delete") }
+                recListBox?.let { fillRecordings(it) }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- TikTok ----------
 
     private val tiktokPackages = listOf(
         "com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.zhiliaoapp.musically.go",
@@ -826,10 +615,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 runOnUiThread {
                     dlg.dismiss()
-                    val send = Intent(Intent.ACTION_SEND)
-                        .setType("video/mp4")
-                        .putExtra(Intent.EXTRA_STREAM, video)
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val send = Intent(Intent.ACTION_SEND).setType("video/mp4")
+                        .putExtra(Intent.EXTRA_STREAM, video).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     val pkg = installedTikTok()
                     if (pkg != null) {
                         send.setPackage(pkg)
@@ -844,61 +631,23 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun deleteRecording(item: RecItem) {
-        AlertDialog.Builder(this)
-            .setTitle("Delete recording?")
-            .setMessage(item.name.removeSuffix(".m4a"))
-            .setPositiveButton("Delete") { _, _ ->
-                if (previewUri == item.uri) stopPreview()
-                try { contentResolver.delete(item.uri, null, null) } catch (_: Exception) { toast("Couldn't delete") }
-                loadRecordings()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    // ---------- headset ----------
-
-    private val deviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) = updateHeadset()
-        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = updateHeadset()
-    }
-
-    private fun headsetType(): Int {
-        val outs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        if (outs.any {
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-            }) return HEADSET_WIRED
-        if (outs.any {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    it.type == 26 /* BLE headset */
-            }) return HEADSET_BT
-        return HEADSET_NONE
-    }
-
-    private fun updateHeadset() {
-        when (headsetType()) {
-            HEADSET_WIRED -> { tvHeadset.text = "🎧 Wired headset"; tvHeadset.setTextColor(Color.parseColor("#2E7D32")) }
-            HEADSET_BT -> { tvHeadset.text = "🎧 Bluetooth (delay)"; tvHeadset.setTextColor(Color.parseColor("#E65100")) }
-            else -> { tvHeadset.text = "No headset"; tvHeadset.setTextColor(Color.parseColor("#C62828")) }
-        }
-    }
-
-    // ---------- TikTok ----------
-
     private fun showLiveHelp() {
+        val steps = if (fxMode)
+            "Mode: With effects\n\n" +
+                "1. Start your song here.\n\n" +
+                "2. Open TikTok → + → LIVE → Mobile gaming (screen share) → Go LIVE.\n\n" +
+                "3. In TikTok LIVE, MUTE the mic (your voice comes from this app).\n\n" +
+                "4. Come back to Live Sing and keep it on screen while you sing."
+        else
+            "Mode: Zero delay\n\n" +
+                "1. Start your song here.\n\n" +
+                "2. Open TikTok → + → LIVE → Mobile gaming (screen share) → Go LIVE.\n\n" +
+                "3. Keep TikTok's mic ON – it takes your voice directly, no delay.\n\n" +
+                "4. Come back to Live Sing and keep it on screen while you sing.\n\n" +
+                "Don't press Record while live in this mode."
         AlertDialog.Builder(this)
             .setTitle("Go live on TikTok")
-            .setMessage(
-                "1. Start your song here and turn the Mic ON.\n\n" +
-                    "2. Open TikTok → + → LIVE → Mobile gaming (screen share) → Go LIVE.\n\n" +
-                    "3. Come back to Live Sing and keep it on screen while you sing. Viewers see the lyrics and hear the music + your voice.\n\n" +
-                    "4. If viewers hear your voice twice, mute the mic inside TikTok LIVE.\n\n" +
-                    "Tip: do a short test LIVE first."
-            )
+            .setMessage(steps)
             .setPositiveButton("Open TikTok") { _, _ -> openTikTok() }
             .setNegativeButton("Close", null)
             .show()
@@ -911,22 +660,59 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.zhiliaoapp.musically")))
-        } catch (_: Exception) {
-            toast("TikTok isn't installed")
+        } catch (_: Exception) { toast("TikTok isn't installed") }
+    }
+
+    // ---------- headset ----------
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) = updateHeadset()
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = updateHeadset()
+    }
+
+    private fun headsetType(): Int {
+        val outs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        if (outs.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }) return HEADSET_WIRED
+        if (outs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == 26
+            }) return HEADSET_BT
+        return HEADSET_NONE
+    }
+
+    private fun updateHeadset() {
+        when (headsetType()) {
+            HEADSET_WIRED -> { tvHeadset.text = "🎧 Wired"; tvHeadset.setTextColor(Color.parseColor("#2E7D32")) }
+            HEADSET_BT -> { tvHeadset.text = "🎧 Bluetooth"; tvHeadset.setTextColor(Color.parseColor("#E65100")) }
+            else -> { tvHeadset.text = "No headset"; tvHeadset.setTextColor(Color.parseColor("#C62828")) }
         }
     }
 
     // ---------- helpers ----------
 
-    private fun bindSlider(bar: SeekBar, labelId: Int, onChange: (Int) -> Unit) {
-        val label = findViewById<TextView>(labelId)
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun addSlider(parent: LinearLayout, label: String, value: Int, onChange: (Int) -> Unit): SeekBar {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        row.addView(TextView(this).apply { text = label; textSize = 13f },
+            LinearLayout.LayoutParams(dp(78), LinearLayout.LayoutParams.WRAP_CONTENT))
+        val bar = SeekBar(this).apply { max = 100; progress = value }
+        row.addView(bar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val v = TextView(this).apply { text = value.toString(); textSize = 13f; gravity = Gravity.END }
+        row.addView(v, LinearLayout.LayoutParams(dp(32), LinearLayout.LayoutParams.WRAP_CONTENT))
         bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
-                label.text = p.toString(); onChange(p)
-            }
+            override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) { v.text = p.toString(); onChange(p) }
             override fun onStartTrackingTouch(s: SeekBar) {}
             override fun onStopTrackingTouch(s: SeekBar) {}
         })
+        parent.addView(row)
+        return bar
     }
 
     private fun displayName(uri: Uri): String? = try {
@@ -934,11 +720,6 @@ class MainActivity : AppCompatActivity() {
             if (it.moveToFirst()) it.getString(0) else null
         }
     } catch (_: Exception) { null }
-
-    private fun hideKeyboard() {
-        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.hideSoftInputFromWindow(etQuery.windowToken, 0)
-    }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 

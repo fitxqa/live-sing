@@ -18,6 +18,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -52,6 +53,7 @@ class RecorderService : Service() {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         const val EXTRA_TITLE = "title"
+        const val EXTRA_WITH_MIC = "withMic"
         const val ACTION_STOP = "qa.fitx.livesing.STOP_REC"
         private const val CHANNEL = "recording"
 
@@ -81,6 +83,7 @@ class RecorderService : Service() {
             intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
         else @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Live Sing"
+        val withMic = intent?.getBooleanExtra(EXTRA_WITH_MIC, false) ?: false
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
         val proj = try { if (data != null) mpm.getMediaProjection(code, data) else null } catch (e: Exception) { null }
@@ -98,7 +101,7 @@ class RecorderService : Service() {
         RecState.error = null
         RecState.startMs = SystemClock.elapsedRealtime()
         RecState.recording = true
-        Thread { record(proj, title) }.start()
+        Thread { record(proj, title, withMic) }.start()
         return START_NOT_STICKY
     }
 
@@ -127,12 +130,13 @@ class RecorderService : Service() {
 
     @SuppressLint("MissingPermission")
     @RequiresApi(29)
-    private fun record(proj: MediaProjection, title: String) {
+    private fun record(proj: MediaProjection, title: String, withMic: Boolean) {
         val rate = 48000
         val channels = 2
         val bytesPerFrame = 4
         var uri: Uri? = null
         var rec: AudioRecord? = null
+        var micRec: AudioRecord? = null
         var enc: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var muxStarted = false
@@ -157,6 +161,13 @@ class RecorderService : Service() {
                 .setAudioPlaybackCaptureConfig(cfg)
                 .build()
             rec = r
+            // Zero delay mode: the voice isn't played by the app, so record it from the mic too.
+            val mic: AudioRecord? = if (withMic) try {
+                val mb = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                AudioRecord(MediaRecorder.AudioSource.VOICE_PERFORMANCE, rate, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, maxOf(mb * 4, 16384)).takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+            } catch (_: Exception) { null } else null
+            micRec = mic
 
             val safe = title.take(40).replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "Live Sing" }
             val name = "$safe ${SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.US).format(Date())}.m4a"
@@ -184,7 +195,8 @@ class RecorderService : Service() {
                 codec.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 codec.start()
 
-                val chunk = ByteArray(4096)
+                val pcm = ShortArray(2048)
+                val micBuf = ShortArray(1024)
                 val info = MediaCodec.BufferInfo()
                 var totalFrames = 0L
                 var track = -1
@@ -192,16 +204,31 @@ class RecorderService : Service() {
                 var done = false
                 var guard = 0
                 r.startRecording()
+                mic?.startRecording()
 
                 while (!done) {
                     if (!eosSent) {
-                        val n = if (running) r.read(chunk, 0, chunk.size) else 0
+                        var n = if (running) r.read(pcm, 0, pcm.size) else 0
+                        if (n > 0 && mic != null) {
+                            val frames = n / 2
+                            val m = mic.read(micBuf, 0, frames, AudioRecord.READ_NON_BLOCKING)
+                            for (k in 0 until maxOf(0, m)) {
+                                val v = (micBuf[k] * 1.3f).toInt()
+                                val l = (pcm[2 * k] + v).coerceIn(-32768, 32767)
+                                val rr = (pcm[2 * k + 1] + v).coerceIn(-32768, 32767)
+                                pcm[2 * k] = l.toShort()
+                                pcm[2 * k + 1] = rr.toShort()
+                            }
+                        }
                         val inIdx = codec.dequeueInputBuffer(10000)
                         if (inIdx >= 0) {
                             val ib = codec.getInputBuffer(inIdx)!!
                             ib.clear()
-                            val len = if (n > 0) minOf(n, ib.remaining()) else 0
-                            if (len > 0) ib.put(chunk, 0, len)
+                            ib.order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                            if (n < 0) n = 0
+                            val shorts = minOf(n, ib.remaining() / 2)
+                            if (shorts > 0) ib.asShortBuffer().put(pcm, 0, shorts)
+                            val len = shorts * 2
                             val pts = totalFrames * 1_000_000L / rate
                             totalFrames += (len / bytesPerFrame).toLong()
                             if (!running) {
@@ -239,6 +266,7 @@ class RecorderService : Service() {
                     }
                 }
                 try { r.stop() } catch (_: Exception) {}
+                try { mic?.stop() } catch (_: Exception) {}
                 try { codec.stop() } catch (_: Exception) {}
                 if (muxStarted) try { mux.stop() } catch (_: Exception) {}
             }
@@ -247,6 +275,7 @@ class RecorderService : Service() {
             RecState.error = "Recording failed: ${e.message ?: "unknown error"}"
         } finally {
             try { rec?.release() } catch (_: Exception) {}
+            try { micRec?.release() } catch (_: Exception) {}
             try { enc?.release() } catch (_: Exception) {}
             try { muxer?.release() } catch (_: Exception) {}
             uri?.let {
