@@ -593,9 +593,6 @@ class MainActivity : AppCompatActivity() {
         "com.tiktok.lite.go", "com.ss.android.ugc.aweme"
     )
 
-    private fun installedTikTok(): String? = tiktokPackages.firstOrNull {
-        try { packageManager.getPackageInfo(it, 0); true } catch (_: Exception) { false }
-    }
 
     private fun shareToTikTok(item: RecItem) {
         if (Build.VERSION.SDK_INT < 29) { toast("Needs Android 10 or newer"); return }
@@ -615,20 +612,33 @@ class MainActivity : AppCompatActivity() {
                 }
                 runOnUiThread {
                     dlg.dismiss()
-                    val send = Intent(Intent.ACTION_SEND).setType("video/mp4")
-                        .putExtra(Intent.EXTRA_STREAM, video).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    val pkg = installedTikTok()
-                    if (pkg != null) {
-                        send.setPackage(pkg)
-                        try { startActivity(send); return@runOnUiThread } catch (_: Exception) { send.setPackage(null) }
-                    }
-                    toast("Video saved in Movies/LiveSing")
-                    startActivity(Intent.createChooser(send, "Share video"))
+                    shareVideo(video)
                 }
             } catch (e: Exception) {
                 runOnUiThread { dlg.dismiss(); toast("Couldn't make video: ${e.message ?: "error"}") }
             }
         }.start()
+    }
+
+    private fun shareVideo(video: Uri) {
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("video/mp4")
+            .putExtra(Intent.EXTRA_STREAM, video)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        send.clipData = android.content.ClipData.newRawUri("video", video)
+        AlertDialog.Builder(this)
+            .setTitle("Video ready")
+            .setMessage("Saved in Movies/LiveSing.\n\nTap Share and choose TikTok. If TikTok isn't in the list, open TikTok → + → Upload and pick the video from your gallery.")
+            .setPositiveButton("Share") { _, _ ->
+                try {
+                    startActivity(Intent.createChooser(send, "Share to TikTok").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                } catch (e: Exception) {
+                    toast("Couldn't open share menu")
+                }
+            }
+            .setNeutralButton("Open TikTok") { _, _ -> openTikTok() }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun showLiveHelp() {
@@ -654,13 +664,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openTikTok() {
+        // 1. Normal launch
         for (p in tiktokPackages) {
             val i = packageManager.getLaunchIntentForPackage(p)
-            if (i != null) { startActivity(i); return }
+            if (i != null) {
+                try {
+                    startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    toast("Opening TikTok…")
+                    return
+                } catch (_: Exception) {}
+            }
         }
+        // 2. Any launcher activity of a TikTok package
         try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.zhiliaoapp.musically")))
-        } catch (_: Exception) { toast("TikTok isn't installed") }
+            val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val match = packageManager.queryIntentActivities(main, 0)
+                .firstOrNull { it.activityInfo.packageName in tiktokPackages || it.activityInfo.packageName.contains("tiktok") }
+            if (match != null) {
+                startActivity(Intent(main).setClassName(match.activityInfo.packageName, match.activityInfo.name)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                toast("Opening TikTok…")
+                return
+            }
+        } catch (_: Exception) {}
+        // 3. TikTok link (opens the app if installed)
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.tiktok.com/")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        } catch (_: Exception) {}
+        toast("Couldn't find TikTok. Open it from your home screen.")
     }
 
     // ---------- headset ----------
